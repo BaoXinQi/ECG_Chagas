@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+.venv/
+training_cache/
+*.tmp
+*.npy
+*.npz
+*.dat
+*.hea
+*.hdf5
+*.csv
+*.log
+*.pt
+!/assets/pl_initialization.pt
+!/assets/pl_model.pt

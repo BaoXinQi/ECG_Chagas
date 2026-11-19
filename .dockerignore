@@ -1,0 +1,13 @@
+.git/
+.github/
+**/__pycache__/
+**/*.pyc
+.venv/
+training_cache/
+**/*.tmp
+**/*.npy
+**/*.npz
+**/*.hea
+**/*.dat
+**/*.hdf5
+**/*.log

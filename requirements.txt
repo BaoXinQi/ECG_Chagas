@@ -1,0 +1,12 @@
+# Match the DGX runtime. The CUDA wheel also supports CPU-only inference.
+--extra-index-url https://download.pytorch.org/whl/cu117
+torch==2.0.1+cu117
+numpy==1.26.4
+scipy==1.11.3
+pandas==2.1.1
+wfdb==4.1.2
+scikit-learn==1.3.1
+
+# Direct WFDB dependencies, pinned to the DGX versions.
+matplotlib==3.8.0
+requests==2.33.1

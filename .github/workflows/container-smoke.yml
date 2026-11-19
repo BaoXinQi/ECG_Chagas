@@ -1,0 +1,195 @@
+name: Container smoke test
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: container-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  docker-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      SMOKE_DIR: ${{ runner.temp }}/ecg-chagas-smoke
+    steps:
+      - name: Check out the submitted package
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Build the actual submission Dockerfile from scratch
+        run: docker build --pull --no-cache --progress plain --tag ecg-chagas:smoke .
+
+      - name: Check versions, official wrapper bytes, and synthetic fixtures offline
+        shell: bash
+        run: |
+          mkdir -p "$SMOKE_DIR"
+          docker run --rm -i --network none \
+            --mount "type=bind,source=$SMOKE_DIR,target=/smoke" \
+            ecg-chagas:smoke python - <<'PY'
+          from pathlib import Path
+          import hashlib
+          import importlib.metadata
+          import json
+          import sys
+          import numpy as np
+          import torch
+          import wfdb
+
+          expected_hashes = {
+              'train_model.py': '213fc44ecff13de82343598a7c5d3bd700f4ca46b094acfe68f11a8f2bede6aa',
+              'run_model.py': 'd23f4305fdca2693e032835aaea9e9d1ee4530dd2a2bd05d6dfd2a8746223ab7',
+              'helper_code.py': '554c93f9f91d3c8216506a68149d40201fb60db874f04f737a40563d3d24d841',
+          }
+          for name, expected in expected_hashes.items():
+              actual = hashlib.sha256(Path(name).read_bytes()).hexdigest()
+              assert actual == expected, (name, actual, expected)
+          expected_versions = {
+              'torch': '2.0.1+cu117', 'numpy': '1.26.4', 'scipy': '1.11.3',
+              'pandas': '2.1.1', 'wfdb': '4.1.2',
+          }
+          versions = {name: importlib.metadata.version(name) for name in expected_versions}
+          assert versions == expected_versions, versions
+          assert sys.version_info[:3] == (3, 10, 20), sys.version
+          assert not torch.cuda.is_available(), 'This smoke test must use CPU only.'
+          assert Path('assets/pl_initialization.pt').is_file()
+
+          root = Path('/smoke')
+          training, holdout = root / 'training', root / 'unlabeled'
+          training.mkdir()
+          holdout.mkdir()
+          (root / 'trained').mkdir()
+          (root / 'empty-model').mkdir()
+          assert not list((root / 'trained').iterdir())
+          leads = ['I', 'II', 'III', 'aVR', 'aVL', 'aVF', 'V1', 'V2', 'V3', 'V4', 'V5', 'V6']
+
+          def write_record(folder, name, fs, n_samples, names, comments, seed):
+              rng = np.random.default_rng(seed)
+              time = np.arange(n_samples) / fs
+              signal = np.stack([
+                  0.35 * np.sin(2 * np.pi * 1.2 * time + lead * 0.09)
+                  + 0.04 * np.sin(2 * np.pi * 5.7 * time)
+                  + rng.normal(0, 0.005, n_samples)
+                  for lead in range(12)
+              ], axis=1)
+              wfdb.wrsamp(name, fs=fs, units=['mV'] * 12, sig_name=names,
+                          p_signal=signal, fmt=['16'] * 12,
+                          adc_gain=[1000] * 12, baseline=[0] * 12,
+                          comments=comments, write_dir=str(folder))
+
+          # Only artificial signals: these fixtures never use patient data.
+          # Preserve the strong-label structure of the real training sources.
+          for index in range(12):
+              source = 'CODE-15%' if index < 8 else ('SaMi-Trop' if index < 10 else 'PTB-XL')
+              label = bool(index % 2) if index < 8 else index < 10
+              comments = ['Age: 55', 'Sex: Male', f'Source: {source}', f'Chagas label: {label}']
+              write_record(training, f'artificial_{index:02d}', 500, 5000, leads, comments, index)
+          write_record(holdout, 'artificial_500hz', 500, 5000, leads, [], 101)
+          write_record(holdout, 'artificial_400hz_7sec_reordered', 400, 2800, leads[::-1], [], 102)
+          write_record(holdout, 'artificial_100hz', 100, 1000, leads, [], 103)
+          report = {
+              'purpose': 'Container and training/inference interface verification; no performance estimate.',
+              'data': 'Artificial waveforms only; no patient data.',
+              'versions': versions, 'python': sys.version,
+              'official_reference_commit': '6d26eec583200734bb03e08955df430f65ed2bc5',
+              'official_wrapper_sha256': expected_hashes,
+              'training_records': 12, 'inference_records': 3,
+          }
+          (root / 'environment-and-fixtures.json').write_text(json.dumps(report, indent=2))
+          print(json.dumps(report, indent=2))
+          PY
+
+      - name: Train through the official wrapper offline on CPU
+        shell: bash
+        run: |
+          docker run --rm --network none \
+            --env ECG_CHAGAS_SMOKE=1 --env CUDA_VISIBLE_DEVICES= \
+            --env OMP_NUM_THREADS=2 --env MKL_NUM_THREADS=2 \
+            --mount "type=bind,source=$SMOKE_DIR/training,target=/data,readonly" \
+            --mount "type=bind,source=$SMOKE_DIR/trained,target=/challenge/model" \
+            ecg-chagas:smoke python train_model.py -d /data -m /challenge/model -v
+
+      - name: Load newly trained weights in a separate offline container
+        shell: bash
+        run: |
+          mkdir -p "$SMOKE_DIR/outputs-trained"
+          docker run --rm --network none \
+            --env CUDA_VISIBLE_DEVICES= --env OMP_NUM_THREADS=2 --env MKL_NUM_THREADS=2 \
+            --mount "type=bind,source=$SMOKE_DIR/unlabeled,target=/data,readonly" \
+            --mount "type=bind,source=$SMOKE_DIR/trained,target=/challenge/model,readonly" \
+            --mount "type=bind,source=$SMOKE_DIR/outputs-trained,target=/outputs" \
+            ecg-chagas:smoke python run_model.py -d /data -m /challenge/model -o /outputs -v
+
+      - name: Check outputs and optionally run the supplied inference bundle offline
+        shell: bash
+        run: |
+          docker run --rm -i --network none \
+            --env CUDA_VISIBLE_DEVICES= --env OMP_NUM_THREADS=2 --env MKL_NUM_THREADS=2 \
+            --mount "type=bind,source=$SMOKE_DIR,target=/smoke" \
+            --mount "type=bind,source=$SMOKE_DIR/empty-model,target=/challenge/model,readonly" \
+            ecg-chagas:smoke python - <<'PY'
+          from pathlib import Path
+          import json
+          import math
+          import subprocess
+          import sys
+          import torch
+          from helper_code import get_label, get_probability, load_text
+
+          root = Path('/smoke')
+          checkpoint = torch.load(root / 'trained/pl_model.pt', map_location='cpu')
+          assert checkpoint['format'] == 'ecg-chagas-pl-v1'
+          assert checkpoint['qa_only'] is True
+          phase_updates = checkpoint['training']['phase_updates']
+          assert phase_updates['head'] >= 1 and phase_updates['joint'] >= 1, phase_updates
+          assert checkpoint['training']['new_SSL_updates'] == 0
+          initial = torch.load('assets/pl_initialization.pt', map_location='cpu')
+          assert set(initial['model']) == set(checkpoint['model'])
+          changed = [name for name, tensor in checkpoint['model'].items()
+                     if not torch.equal(tensor, initial['model'][name])]
+          assert changed, 'Training must actually update model weights.'
+
+          def check_outputs(folder):
+              paths = sorted(folder.glob('*.txt'))
+              assert len(paths) == 3, [str(path) for path in paths]
+              outputs = {}
+              for path in paths:
+                  text = load_text(str(path))
+                  name = text.splitlines()[0]
+                  label, probability = get_label(text), get_probability(text)
+                  assert math.isfinite(float(probability)) and 0 <= float(probability) <= 1
+                  assert int(label) in (0, 1), (name, label)
+                  outputs[name] = {'label': int(label), 'probability': float(probability)}
+              return outputs
+
+          report = {'trained_outputs': check_outputs(root / 'outputs-trained'),
+                    'supervised_phase_updates': phase_updates, 'changed_state_tensors': len(changed),
+                    'new_SSL_updates': 0}
+          if Path('assets/pl_model.pt').is_file():
+              subprocess.run([sys.executable, 'run_model.py', '-d', str(root / 'unlabeled'),
+                              '-m', '/challenge/model', '-o', str(root / 'outputs-bundle'), '-v'], check=True)
+              report['supplied_bundle_outputs'] = check_outputs(root / 'outputs-bundle')
+          else:
+              report['supplied_bundle_outputs'] = 'Not present; only retraining and reloading verified.'
+          report['performance_claim'] = 'None: synthetic interface smoke test only.'
+          (root / 'smoke-results.json').write_text(json.dumps(report, indent=2))
+          print(json.dumps(report, indent=2))
+          PY
+
+      - name: Retain small verification reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: container-smoke-reports
+          path: |
+            ${{ runner.temp }}/ecg-chagas-smoke/environment-and-fixtures.json
+            ${{ runner.temp }}/ecg-chagas-smoke/smoke-results.json
+          if-no-files-found: warn
+          retention-days: 14
