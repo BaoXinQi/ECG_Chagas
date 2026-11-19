@@ -16,8 +16,6 @@ jobs:
   docker-smoke:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    env:
-      SMOKE_DIR: ${{ runner.temp }}/ecg-chagas-smoke
     steps:
       - name: Check out the submitted package
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -26,6 +24,9 @@ jobs:
 
       - name: Build the actual submission Dockerfile from scratch
         run: docker build --pull --no-cache --progress plain --tag ecg-chagas:smoke .
+
+      - name: Set up the test directory
+        run: printf 'SMOKE_DIR=%s/ecg-chagas-smoke\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
 
       - name: Check versions, official wrapper bytes, and synthetic fixtures offline
         shell: bash
