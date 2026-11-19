@@ -61,6 +61,15 @@ jobs:
           assert sys.version_info[:3] == (3, 10, 20), sys.version
           assert not torch.cuda.is_available(), 'This smoke test must use CPU only.'
           assert Path('assets/pl_initialization.pt').is_file()
+          bundled = Path('model/pl_model.pt')
+          bundled_sha = None
+          if bundled.is_file():
+              bundled_sha = hashlib.sha256(bundled.read_bytes()).hexdigest()
+              assert hashlib.sha256(Path('assets/pl_model.pt').read_bytes()).hexdigest() == bundled_sha
+              release = torch.load(bundled, map_location='cpu', weights_only=True)
+              assert release['format'] == 'ecg-chagas-pl-v1' and release['qa_only'] is False
+              assert release['training']['head_cycles'] == 2 and release['training']['joint_cycles'] == 12
+              assert release['training']['new_SSL_updates'] == 0
 
           root = Path('/smoke')
           training, holdout = root / 'training', root / 'unlabeled'
@@ -102,6 +111,7 @@ jobs:
               'official_reference_commit': '6d26eec583200734bb03e08955df430f65ed2bc5',
               'official_wrapper_sha256': expected_hashes,
               'training_records': 12, 'inference_records': 3,
+              'packaged_model_sha256': bundled_sha,
           }
           (root / 'environment-and-fixtures.json').write_text(json.dumps(report, indent=2))
           print(json.dumps(report, indent=2))
@@ -137,6 +147,7 @@ jobs:
             --mount "type=bind,source=$SMOKE_DIR/empty-model,target=/challenge/model,readonly" \
             ecg-chagas:smoke python - <<'PY'
           from pathlib import Path
+          import hashlib
           import json
           import math
           import subprocess
@@ -173,7 +184,9 @@ jobs:
           report = {'trained_outputs': check_outputs(root / 'outputs-trained'),
                     'supervised_phase_updates': phase_updates, 'changed_state_tensors': len(changed),
                     'new_SSL_updates': 0}
-          if Path('assets/pl_model.pt').is_file():
+          proof = json.loads((root / 'environment-and-fixtures.json').read_text())
+          if proof['packaged_model_sha256'] is not None:
+              assert hashlib.sha256(Path('assets/pl_model.pt').read_bytes()).hexdigest() == proof['packaged_model_sha256']
               subprocess.run([sys.executable, 'run_model.py', '-d', str(root / 'unlabeled'),
                               '-m', '/challenge/model', '-o', str(root / 'outputs-bundle'), '-v'], check=True)
               report['supplied_bundle_outputs'] = check_outputs(root / 'outputs-bundle')

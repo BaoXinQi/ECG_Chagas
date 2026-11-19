@@ -14,5 +14,7 @@ RUN mkdir /challenge
 COPY ./ /challenge
 WORKDIR /challenge
 
+RUN if [ -f model/pl_model.pt ]; then cp model/pl_model.pt assets/pl_model.pt; fi
+
 RUN python -m pip install --no-cache-dir -r requirements.txt \
     && python -m pip check

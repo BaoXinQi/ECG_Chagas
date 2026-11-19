@@ -8,6 +8,8 @@ PL uses a small, 100 Hz residual CNN with features pooled from the final two enc
 
 Training uses all eligible labeled WFDB records supplied in `data_folder`. In our full-data run we use the union of public training, development-validation and development-test records, including readable cross-split duplicates previously excluded solely to keep the development splits independent. We use the provided labels, with CODE-15% targets of 0.8 for reported positives and 0.2 for reported negatives. SaMi-Trop and PTB-XL retain their binary targets. Training samples each record once per cycle and multiplies positive-record BCE terms by five. Augmentation includes temporal crop/shift, gain, baseline drift and power-line interference. The fixed recipe trains the classifier for two cycles and then jointly fine-tunes the encoder and classifier for twelve. The final checkpoint is fixed in advance. The previous development validation score is not a score of the full-data checkpoint.
 
+The packaged run used 366,163 records, including 8,190 positive labels. The source totals were 342,733 CODE-15% (6,559 positives), 1,631 SaMi-Trop (all positive), and 21,799 PTB-XL (all negative). We excluded records without a supplied Chagas label, 669 all-zero ECGs and 22 ECGs with less than one second of recorded signal. Training completed 20,034 supervised updates. The SHA-256 of `model/pl_model.pt` is `f7a7e1aac471d3792b41cdc481a1d299ee66ff43a545f2afba2787f38f404a49`.
+
 Training uses the header's source annotation to apply the CODE label policy and reproduce the public-source preprocessing scales. At inference, the same physical-unit pipeline is used for all records, with a common scale and no source annotation. WFDB gains, baselines and named leads are decoded before filtering and resampling. The model masks padding and normalizes only over recorded samples.
 
 ## Run
@@ -19,7 +21,7 @@ python train_model.py -d /path/to/training_wfdb -m /path/to/model -v
 python run_model.py -d /path/to/blind_wfdb -m /path/to/model -o /path/to/outputs
 ```
 
-The train wrapper writes `pl_model.pt` into the supplied model directory. Inference loads that file when present, or loads the packaged full-data checkpoint from `assets/pl_model.pt` when the supplied directory is absent or empty. `assets/pl_initialization.pt` is only used for training. Assets are separate from the mounted model directory. The wrapper stores its temporary waveform cache outside the persistent model directory. No training recordings or patient-level outputs are included.
+The train wrapper writes `pl_model.pt` into the supplied model directory. Inference loads that file when present. If the supplied directory is absent or empty, inference uses the packaged full-data checkpoint in `model/pl_model.pt`. The Docker image copies it to `assets/` so that the standard mount at `/challenge/model` cannot hide it. `assets/pl_initialization.pt` is only used for training. The wrapper stores its temporary waveform cache outside the persistent model directory. No training recordings or patient-level outputs are included.
 
 ```sh
 docker build -t ecg-chagas .

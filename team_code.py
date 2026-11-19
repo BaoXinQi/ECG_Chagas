@@ -13,7 +13,8 @@ from transforms_full import normalize_supervised_batch
 
 MODEL_FILE = 'pl_model.pt'
 MODEL_FORMAT = 'ecg-chagas-pl-v1'
-PACKAGED_MODEL = Path(__file__).resolve().parent / 'assets' / MODEL_FILE
+ENTRY = Path(__file__).resolve().parent
+PACKAGED_MODEL = ENTRY / 'assets' / MODEL_FILE
 
 
 def train_model(data_folder, model_folder, verbose):
@@ -40,7 +41,7 @@ def load_model(model_folder, verbose):
         model_directory = Path(model_folder)
         if model_directory.exists() and any(model_directory.iterdir()):
             raise FileNotFoundError(f'Missing trained model in nonempty directory {model_directory}')
-        trained = PACKAGED_MODEL
+        trained = PACKAGED_MODEL if PACKAGED_MODEL.is_file() else ENTRY / 'model' / MODEL_FILE
     payload = torch.load(trained, map_location='cpu', weights_only=True)
     if payload.get('format') != MODEL_FORMAT:
         raise ValueError(f'Unrecognized PL checkpoint format in {trained}')

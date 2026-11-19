@@ -12,4 +12,4 @@ training_cache/
 *.log
 *.pt
 !/assets/pl_initialization.pt
-!/assets/pl_model.pt
+!/model/pl_model.pt
