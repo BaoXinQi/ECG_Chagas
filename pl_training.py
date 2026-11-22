@@ -1,7 +1,7 @@
-"""Offline, full-corpus training of the fixed PL model.
+"""Offline, full-corpus training of the fixed PL and DEMO model branches.
 
 The supplied public records are all fitting data.  There is no validation
-selection, new SSL, ranking, pseudo-labelling, or demographic input here.
+selection, new SSL, ranking, or pseudo-labelling.
 """
 from __future__ import annotations
 
@@ -24,6 +24,8 @@ from torch.utils.data import DataLoader, Dataset
 
 VERSION = 'ecg-chagas-pl-full-training-v1'
 FORMAT = 'ecg-chagas-pl-v1'
+DEMO_FORMAT = 'ecg-chagas-demo-v1'
+MODEL_FILES = {'PL': 'pl_model.pt', 'DEMO': 'demo_model.pt'}
 SEED = 20261110
 SOURCE_SSL_SHA = '7456d5937433372d552025e1a02cc45b029d78862d571bbaa3cbf108e5e0b5ff'
 SOURCE_SSL_FINGERPRINT = '7d774e91a1333477b6396045a323eb82cc135004e08e485ece559fdb89d49385'
@@ -188,8 +190,9 @@ def read_manifest(value):
 
 
 class TrainingCacheDataset(Dataset):
-    def __init__(self, signals_path, rows):
+    def __init__(self, signals_path, rows, demographics=None):
         self.path = str(Path(signals_path).resolve()); self.rows = rows; self._signals = None
+        self.demographics = demographics
         signals = np.load(self.path, mmap_mode='r')
         require(signals.dtype == np.float16 and signals.ndim == 3 and signals.shape[1:] == (12, 1000), 'Expected float16 N x12x1000 cache')
         require(all(0 <= row['cache_index'] < len(signals) for row in rows), 'Cache index out of range')
@@ -205,18 +208,26 @@ class TrainingCacheDataset(Dataset):
         row = self.rows[position]
         wave = np.array(self._signals[row['cache_index']], dtype=np.float32, copy=True)
         require(np.isfinite(wave).all(), 'Nonfinite prepared waveform: ' + row['record_id'])
-        return {'waveform': wave, 'valid_start': row['valid_start'], 'valid_samples': row['valid_samples'],
+        item = {'waveform': wave, 'valid_start': row['valid_start'], 'valid_samples': row['valid_samples'],
                 'raw_label': np.float32(row['raw_label']), 'target': np.float32(row['target']),
                 'position': position, 'record_id': row['record_id']}
+        if self.demographics is not None:
+            item['demographics'] = self.demographics[position]
+        return item
 
     def close(self): self._signals = None
 
 
-def load_initialization(model, path, *, qa_fixture=False):
+def load_initialization(model, path, *, qa_fixture=False, role='PL'):
     payload = load_torch(path)
     require('model' in payload and 'rng' in payload, 'Initialization must contain complete SSL state and RNG')
-    model.load_state_dict(payload['model'], strict=True)
-    actual = {name: state_sha(getattr(model, name).state_dict()) for name in INITIAL_SHAS}
+    if role == 'DEMO':
+        from model_full import strict_load_ssl_parent
+        proof = strict_load_ssl_parent(model, payload)
+        actual = {name: proof['shared_' + name + '_sha256'] for name in INITIAL_SHAS}
+    else:
+        model.load_state_dict(payload['model'], strict=True)
+        actual = {name: state_sha(getattr(model, name).state_dict()) for name in INITIAL_SHAS}
     if qa_fixture:
         require(payload.get('qa_fixture') is True, 'Custom QA initialization must be explicitly marked')
     else:
@@ -244,7 +255,7 @@ class TrainingLock:
 
 def train_prepared(prepared, model_folder, verbose=False, *, initialization_path=None,
                    device=None, workers=4, threads=4, pause_after_cycles=0,
-                   qa_model_factory=None):
+                   qa_model_factory=None, role='PL'):
     """Train all prepared records; cycle-boundary resume is automatic and exact.
 
     QA-only options require ECG_CHAGAS_SMOKE=1.  They cannot produce an artifact
@@ -253,6 +264,8 @@ def train_prepared(prepared, model_folder, verbose=False, *, initialization_path
     smoke = os.environ.get('ECG_CHAGAS_SMOKE', '') == '1'
     require(not pause_after_cycles or smoke, 'Pause injection is QA-only')
     require(qa_model_factory is None or smoke, 'Custom models are QA-only')
+    require(role in MODEL_FILES, 'Select the PL or DEMO branch')
+    require(role == 'PL' or qa_model_factory is None, 'DEMO QA uses its production architecture')
     require(workers >= 0 and threads > 0, 'Invalid CPU resource limits')
     from model_full import build_model
     from transforms_full import normalize_supervised_batch, augment_supervised_batch
@@ -263,22 +276,31 @@ def train_prepared(prepared, model_folder, verbose=False, *, initialization_path
     initialization_path = Path(initialization_path or base / 'assets' / 'pl_initialization.pt')
     rows = read_manifest(prepared.get('manifest', prepared.get('manifest_path')))
     full_records = len(rows)
+    manifest_sha = hashlib.sha256(canonical(rows).encode()).hexdigest()
     if smoke:
         limit = int(os.environ.get('ECG_CHAGAS_SMOKE_RECORDS', '512'))
         require(limit > 0, 'Invalid smoke record limit'); rows = rows[:limit]
     data = prepared.get('dataset')
     require(data is None or len(rows) == full_records, 'Custom datasets must already match explicit QA manifest')
-    data = data if data is not None else TrainingCacheDataset(prepared['signals_path'], rows)
+    metadata = {}
+    features = None
+    if role == 'DEMO':
+        import demographics
+        require(data is None, 'DEMO uses manifest-bound demographics')
+        features, stats = demographics.training_vectors(rows, qa_only=smoke)
+        metadata['demographics'] = stats
+        source_shas['demographics.py'] = file_sha(demographics.__file__)
+    data = data if data is not None else TrainingCacheDataset(prepared['signals_path'], rows, features)
     require(len(data) == len(rows), 'Dataset and manifest lengths differ')
     batch_size = 256
     head_cycles = joint_cycles = 1 if smoke else None
     if not smoke: head_cycles, joint_cycles = 2, 12
     device = str(device or ('cuda:0' if torch.cuda.is_available() else 'cpu'))
     seed_all(threads)
-    model = qa_model_factory() if qa_model_factory is not None else build_model('PL')
-    initial, initial_hashes = load_initialization(model, initialization_path, qa_fixture=qa_model_factory is not None)
-    manifest_sha = hashlib.sha256(canonical(rows).encode()).hexdigest()
-    config = {'version': VERSION, 'seed': SEED, 'qa_only': smoke, 'training_records': len(rows),
+    model = qa_model_factory() if qa_model_factory is not None else build_model(role)
+    initial, initial_hashes = load_initialization(model, initialization_path, qa_fixture=qa_model_factory is not None,
+                                                 role=role)
+    config = {'version': VERSION, 'role': role, **metadata, 'seed': SEED, 'qa_only': smoke, 'training_records': len(rows),
               'supplied_eligible_records': full_records, 'training_manifest_sha256': manifest_sha,
               'raw_positive_records': sum(row['raw_label'] for row in rows),
               'source_counts': {source: sum(row['source'] == source for row in rows) for source in SOURCES},
@@ -305,10 +327,12 @@ def train_prepared(prepared, model_folder, verbose=False, *, initialization_path
 
 def _train_locked(model, data, rows, initial, config, folder, verbose, pause_after_cycles, normalize, augment):
     config_path = folder / 'training_config.json'; checkpoint_path = folder / 'training_last.pt'
+    role = config['role']
+    model_path = folder / MODEL_FILES[role]
     if config_path.exists():
         require(json.loads(config_path.read_text()) == config, 'Existing full-training configuration changed')
     else:
-        require(not checkpoint_path.exists() and not (folder / 'pl_model.pt').exists(), 'Unbound existing model/checkpoint')
+        require(not checkpoint_path.exists() and not model_path.exists(), 'Unbound existing model/checkpoint')
         atomic_json(config_path, config)
     state = {'phase': 'head', 'cycle': 0, 'completed_cycles': {'head': 0, 'joint': 0}, 'global_step': 0,
              'phase_updates': {'head': 0, 'joint': 0}, 'phase_exposure': {'head': 0, 'joint': 0},
@@ -354,10 +378,11 @@ def _train_locked(model, data, rows, initial, config, folder, verbose, pause_aft
                 wave = batch['waveform'].to(config['device'], dtype=torch.float32)
                 starts = batch['valid_start'].to(config['device']); lengths = batch['valid_samples'].to(config['device'])
                 normalized = normalize(wave, starts, lengths, record_ids=batch['record_id'])
-                transformed = augment(normalized['input'], starts, lengths, generator, role='PL', pl_generator=pl_generator,
+                transformed = augment(normalized['input'], starts, lengths, generator, role=role, pl_generator=pl_generator,
                                       view='strong', record_ids=batch['record_id'])
                 optimizer.zero_grad(set_to_none=True)
-                logits = model.forward_supervised(transformed['input'], transformed['available'])
+                kwargs = {'demographics': batch['demographics'].to(config['device'])} if role == 'DEMO' else {}
+                logits = model.forward_supervised(transformed['input'], transformed['available'], **kwargs)
                 require(logits.shape == (n,) and bool(torch.isfinite(logits).all()), 'Nonfinite training logits')
                 raw = batch['raw_label'].to(config['device'], dtype=torch.float32)
                 target = batch['target'].to(config['device'], dtype=torch.float32)
@@ -391,7 +416,8 @@ def _train_locked(model, data, rows, initial, config, folder, verbose, pause_aft
             commit('complete' if state['complete'] else 'running')
             if pause_after_cycles and sum(state['completed_cycles'].values()) >= pause_after_cycles and not state['complete']:
                 commit('paused'); return state
-        artifact = {'format': FORMAT, 'model': {name: value.detach().cpu() for name, value in model.state_dict().items()},
+        model_format = DEMO_FORMAT if role == 'DEMO' else FORMAT
+        artifact = {'format': model_format, 'model': {name: value.detach().cpu() for name, value in model.state_dict().items()},
                     'qa_only': config['qa_only'], 'training_fingerprint': config['fingerprint'],
                     'training': {'records': len(rows), 'head_cycles': config['head_cycles'], 'joint_cycles': config['joint_cycles'],
                                  'new_supervised_updates': state['global_step'], 'new_SSL_updates': 0,
@@ -399,9 +425,11 @@ def _train_locked(model, data, rows, initial, config, folder, verbose, pause_aft
                                  'phase_positive_exposure': state['phase_positive_exposure'],
                                  'validation_selection': False, 'source_ssl_sha256': SOURCE_SSL_SHA},
                     'model_module_sha256': {name: state_sha(getattr(model, name).state_dict()) for name in INITIAL_SHAS}}
-        atomic_torch(folder / 'pl_model.pt', artifact)
-        atomic_json(folder / 'training_complete.json', {**state, 'format': FORMAT, 'qa_only': config['qa_only'],
-                                                        'model_sha256': file_sha(folder / 'pl_model.pt'),
+        if role == 'DEMO':
+            artifact['demographics'] = config['demographics']
+        atomic_torch(model_path, artifact)
+        atomic_json(folder / 'training_complete.json', {**state, 'format': model_format, 'qa_only': config['qa_only'],
+                                                        'model_sha256': file_sha(model_path),
                                                         'fingerprint': config['fingerprint'], 'validation_selection': False})
         return state
     except BaseException as error:
@@ -423,15 +451,17 @@ def train_pl(data_folder, model_folder, verbose=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--prepared-cache', type=Path, required=True)
+    parser.add_argument('--manifest', type=Path, help='Override manifest.csv with an aligned demographic manifest')
     parser.add_argument('--model-folder', type=Path, required=True)
     parser.add_argument('--initialization', type=Path)
+    parser.add_argument('--role', choices=MODEL_FILES, default='PL')
     parser.add_argument('--device'); parser.add_argument('--workers', type=int, default=4)
     parser.add_argument('--threads', type=int, default=4)
     args = parser.parse_args(); cache = args.prepared_cache
-    prepared = {'manifest_path': cache / 'manifest.csv', 'signals_path': cache / 'signals.npy',
+    prepared = {'manifest_path': args.manifest or cache / 'manifest.csv', 'signals_path': cache / 'signals.npy',
                 'metadata': json.loads((cache / 'metadata.json').read_text())}
     train_prepared(prepared, args.model_folder, True, initialization_path=args.initialization,
-                   device=args.device, workers=args.workers, threads=args.threads)
+                   device=args.device, workers=args.workers, threads=args.threads, role=args.role)
 
 
 if __name__ == '__main__': main()

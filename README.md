@@ -1,32 +1,79 @@
 # ECG_Chagas
 
-ECG-only screening for Chagas disease for the 2025 George B. Moody PhysioNet Challenge. The entry predicts a probability from a 12-lead WFDB record. The official scoring code ranks those probabilities at the 5% referral capacity. The required secondary binary output uses a fixed probability threshold of 0.5.
+An ensemble of two small 100 Hz residual CNNs for Chagas screening in the
+2025 George B. Moody PhysioNet Challenge. PL uses the ECG waveform alone.
+DEMO conditions the projected ECG features on the age and sex fields in the WFDB
+header. The entry averages their two logits with equal weights and applies a
+sigmoid. The official score uses the highest-scoring 5% of the cohort. The
+required secondary binary output uses a probability threshold of 0.5.
 
-## Model and data
+## Model and training
 
-PL uses a small, 100 Hz residual CNN with features pooled from the final two encoder stages. The starting encoder was trained for 20 cycles to reconstruct masked ECG segments from 292,296 public Challenge recordings in our original development training split (273,573 CODE-15%, 1,305 SaMi-Trop and 17,418 PTB-XL). The initialization also contains the original untrained classification head. The pretraining did not use Chagas labels or private Challenge data. The 12-lead model uses no demographic, database, or patient identifier at inference.
+Both branches pool the final two encoder stages over observed samples, excluding
+padding. PL uses power-line harmonics as its additive noise augmentation. DEMO
+uses Gaussian noise and modulates the ECG features with a small network taking
+age, sex and two missingness indicators. Age is capped at 89 and missing age is
+imputed with the median capped age of the fitting records. Sex is encoded as 0
+for female, 1 for male and 0.5 when unavailable. When age and sex are both
+unavailable, DEMO bypasses demographic modulation for that recording.
 
-Training uses all eligible labeled WFDB records supplied in `data_folder`. In our full-data run we use the union of public training, development-validation and development-test records, including readable cross-split duplicates previously excluded solely to keep the development splits independent. We use the provided labels, with CODE-15% targets of 0.8 for reported positives and 0.2 for reported negatives. SaMi-Trop and PTB-XL retain their binary targets. Training samples each record once per cycle and multiplies positive-record BCE terms by five. Augmentation includes temporal crop/shift, gain, baseline drift and power-line interference. The fixed recipe trains the classifier for two cycles and then jointly fine-tunes the encoder and classifier for twelve. The final checkpoint is fixed in advance. The previous development validation score is not a score of the full-data checkpoint.
+Both branches use the same encoder and original untrained classification head
+initialization. The encoder was pretrained for 20 cycles to reconstruct masked
+segments on 292,296 public Challenge training recordings in the original
+development split (273,573 CODE-15%, 1,305 SaMi-Trop and 17,418 PTB-XL).
+Pretraining used neither Chagas labels nor private Challenge data.
 
-The packaged run used 366,163 records, including 8,190 positive labels. The source totals were 342,733 CODE-15% (6,559 positives), 1,631 SaMi-Trop (all positive), and 21,799 PTB-XL (all negative). We excluded records without a supplied Chagas label, 669 all-zero ECGs and 22 ECGs with less than one second of recorded signal. Training completed 20,034 supervised updates. The SHA-256 of `model/pl_model.pt` is `f7a7e1aac471d3792b41cdc481a1d299ee66ff43a545f2afba2787f38f404a49`.
+The bundled branches were each fitted on the same 366,163 usable public labeled
+records, including the public data that served as local development holdouts.
+There were 342,733 CODE-15% records (6,559 positive), 1,631 SaMi-Trop records
+(all positive) and 21,799 PTB-XL records (all negative). We excluded records
+without a supplied binary Chagas label, 669 all-zero records, and 22 records
+with less than one second of recorded signal. WFDB gains, baselines and named
+leads are decoded before filtering and resampling. Training uses the supplied
+source fields for signal scale and target construction. Inference uses a
+common physical-unit pipeline and requires no dataset or patient identifier.
 
-Training uses the header's source annotation to apply the CODE label policy and reproduce the public-source preprocessing scales. At inference, the same physical-unit pipeline is used for all records, with a common scale and no source annotation. WFDB gains, baselines and named leads are decoded before filtering and resampling. The model masks padding and normalizes only over recorded samples.
+CODE-15% targets are 0.8 for reported positives and 0.2 for reported negatives.
+SaMi-Trop and PTB-XL retain their supplied binary labels. Each cycle presents
+each ECG once and weights each positive term in the binary cross-entropy by
+five. Training uses AdamW, batch size 256 and two cycles of head fitting
+followed by twelve cycles of joint fine-tuning. The full-data fits each used
+20,034 supervised updates. The initial head learning rate is 0.001. During
+joint fine-tuning, encoder and head learning rates are respectively
+(0.0001, 0.001) for cycles 1–5, (0.00003, 0.0003) for cycles 6–10, and
+(0.00001, 0.0001) for cycles 11–12. The final cycle was fixed before fitting,
+with the two branches combined in logit space as in the development comparison.
 
 ## Run
 
-The Challenge wrappers `train_model.py`, `run_model.py`, and `helper_code.py` are unchanged from the official Python example at `6d26eec583200734bb03e08955df430f65ed2bc5`. The Docker image contains the weights and dependencies needed for network-free execution. Mount the WFDB training data read-only and use a writable output directory for generated models.
-
-```sh
-python train_model.py -d /path/to/training_wfdb -m /path/to/model -v
-python run_model.py -d /path/to/blind_wfdb -m /path/to/model -o /path/to/outputs
-```
-
-The train wrapper writes `pl_model.pt` into the supplied model directory. Inference loads that file when present. If the supplied directory is absent or empty, inference uses the packaged full-data checkpoint in `model/pl_model.pt`. The Docker image copies it to `assets/` so that the standard mount at `/challenge/model` cannot hide it. `assets/pl_initialization.pt` is only used for training. The wrapper stores its temporary waveform cache outside the persistent model directory. No training recordings or patient-level outputs are included.
+The Challenge wrappers `train_model.py`, `run_model.py` and `helper_code.py`
+are from the official Python example at commit
+`6d26eec583200734bb03e08955df430f65ed2bc5`.
 
 ```sh
 docker build -t ecg-chagas .
+python train_model.py -d /path/to/training_wfdb -m /path/to/model -v
+python run_model.py -d /path/to/evaluation_wfdb -m /path/to/model -o /path/to/outputs -v
 ```
 
-Use an NVIDIA-compatible container runtime for GPU training. Inference is supported on CPU. The repository's container check uses generated WFDB inputs and separate network-disabled containers for training and inference.
+The training command reads the supplied WFDB data, fits both branches with the
+bundled SSL initialization, and writes `ensemble.pt` to the requested model
+directory. GPU is recommended for full-corpus training. Both training and
+inference run without network access once the image is built. Use a writable
+temporary location with at least 10 GB of free space during training.
 
-Dataset references: [CODE-15%](https://zenodo.org/records/4916206), [SaMi-Trop](https://zenodo.org/records/4905618), [PTB-XL 1.0.3](https://physionet.org/content/ptb-xl/1.0.3/), and the [official training data and labels](https://moody-challenge.physionet.org/2025/#data).
+For direct evaluation of the bundled frozen full-data checkpoint, point
+`run_model.py` to an empty model directory. This route is available if the
+organizers choose to score the prebuilt checkpoint. Inference supports CPU and logs
+which checkpoint it loaded in verbose mode. The Docker image copies the frozen
+checkpoint to `assets/` so it remains available when the runner mounts a model
+directory over `/challenge/model`. The package contains no training records or
+patient-level predictions.
+
+The SHA-256 of the bundled `model/ensemble.pt` is
+`e5dfd3f7843efd73825520873526f5e7c7310de0154a66b41bdf030356e9f8be`.
+
+Datasets: [CODE-15%](https://zenodo.org/records/4916206),
+[SaMi-Trop](https://zenodo.org/records/4905618),
+[PTB-XL 1.0.3](https://physionet.org/content/ptb-xl/1.0.3/), and
+[the official Challenge data and labels](https://moody-challenge.physionet.org/2025/#data).

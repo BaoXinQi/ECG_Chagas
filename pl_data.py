@@ -17,12 +17,13 @@ from pathlib import Path
 import numpy as np
 
 from helper_code import find_records, get_label, get_source, load_header
+from demographics import header_values
 from signal_io import UnusableSignal, read_signal
 
 
-VERSION = 'ecg-chagas-public-pl-data-v1'
+VERSION = 'ecg-chagas-public-supervised-data-v2'
 FIELDS = ('cache_index', 'record_id', 'source', 'raw_label', 'target',
-          'valid_start', 'valid_samples')
+          'valid_start', 'valid_samples', 'age', 'is_male')
 SOURCE_ALIASES = {'code15': 'CODE15', 'samitrop': 'SAMITROP', 'ptbxl': 'PTBXL'}
 
 
@@ -104,7 +105,8 @@ def _inventory(folder):
             path = record.parent / name
             stat = path.stat()  # Broken/missing files are I/O failures, never label exclusions.
             inventory.update(_json([name, stat.st_size, stat.st_mtime_ns]).encode())
-        candidates.append((relative, source, int(raw)))
+        age, is_male = header_values(header)
+        candidates.append((relative, source, int(raw), age, is_male))
     if not candidates:
         raise ValueError('No labelled WFDB records from the three supported public sources')
     return candidates, inventory.hexdigest(), skipped, len(records)
@@ -143,7 +145,8 @@ def prepare_training_cache(data_folder, cache_dir, verbose=False):
     cache = Path(cache_dir).resolve()
     cache.mkdir(parents=True, exist_ok=True)
     base = Path(__file__).resolve().parent
-    code = {name: _sha(base / name) for name in ('pl_data.py', 'signal_io.py', 'helper_code.py')}
+    code = {name: _sha(base / name) for name in
+            ('pl_data.py', 'signal_io.py', 'helper_code.py', 'demographics.py')}
     candidates, inventory, skipped, discovered = _inventory(folder)
     identity = {'version': VERSION, 'input_folder': str(folder),
                 'inventory_sha256': inventory, 'code_sha256': code}
@@ -167,7 +170,7 @@ def prepare_training_cache(data_folder, cache_dir, verbose=False):
             with manifest_tmp.open('w', newline='', encoding='utf8') as stream:
                 writer = csv.DictWriter(stream, fieldnames=FIELDS)
                 writer.writeheader()
-                for number, (relative, source, raw) in enumerate(candidates, 1):
+                for number, (relative, source, raw, age, is_male) in enumerate(candidates, 1):
                     try:
                         wave, valid_start, valid_samples = read_signal(folder / relative, source=source)
                     except UnusableSignal as exc:
@@ -185,7 +188,8 @@ def prepare_training_cache(data_folder, cache_dir, verbose=False):
                     signals[accepted] = wave
                     writer.writerow({'cache_index': accepted, 'record_id': relative.replace('\\', '/'),
                                      'source': source, 'raw_label': raw, 'target': float(target),
-                                     'valid_start': valid_start, 'valid_samples': valid_samples})
+                                     'valid_start': valid_start, 'valid_samples': valid_samples,
+                                     'age': age, 'is_male': is_male})
                     counts[source]['records'] += 1
                     counts[source]['positive'] += raw
                     counts[source]['negative'] += 1 - raw

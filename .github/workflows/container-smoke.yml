@@ -2,7 +2,7 @@ name: Container smoke test
 
 on:
   push:
-    branches: [main]
+    branches: [main, submission-check]
   workflow_dispatch:
 
 permissions:
@@ -61,15 +61,19 @@ jobs:
           assert sys.version_info[:3] == (3, 10, 20), sys.version
           assert not torch.cuda.is_available(), 'This smoke test must use CPU only.'
           assert Path('assets/pl_initialization.pt').is_file()
-          bundled = Path('model/pl_model.pt')
-          bundled_sha = None
-          if bundled.is_file():
-              bundled_sha = hashlib.sha256(bundled.read_bytes()).hexdigest()
-              assert hashlib.sha256(Path('assets/pl_model.pt').read_bytes()).hexdigest() == bundled_sha
-              release = torch.load(bundled, map_location='cpu', weights_only=True)
-              assert release['format'] == 'ecg-chagas-pl-v1' and release['qa_only'] is False
-              assert release['training']['head_cycles'] == 2 and release['training']['joint_cycles'] == 12
-              assert release['training']['new_SSL_updates'] == 0
+          bundled = Path('model/ensemble.pt')
+          bundled_sha = hashlib.sha256(bundled.read_bytes()).hexdigest()
+          assert hashlib.sha256(Path('assets/ensemble.pt').read_bytes()).hexdigest() == bundled_sha
+          release = torch.load(bundled, map_location='cpu', weights_only=True)
+          assert release['format'] == 'ecg-chagas-ensemble-v1'
+          for role in ('PL', 'DEMO'):
+              checkpoint = release[role]
+              assert checkpoint['format'] == f'ecg-chagas-{role.lower()}-v1'
+              assert checkpoint['qa_only'] is False
+              assert checkpoint['training']['head_cycles'] == 2 and checkpoint['training']['joint_cycles'] == 12
+              assert checkpoint['training']['new_SSL_updates'] == 0
+          assert release['PL']['training']['records'] == release['DEMO']['training']['records'] == 366163
+          assert np.isfinite(release['DEMO']['demographics']['age_median_capped'])
 
           root = Path('/smoke')
           training, holdout = root / 'training', root / 'unlabeled'
@@ -99,25 +103,32 @@ jobs:
           for index in range(12):
               source = 'CODE-15%' if index < 8 else ('SaMi-Trop' if index < 10 else 'PTB-XL')
               label = bool(index % 2) if index < 8 else index < 10
-              comments = ['Age: 55', 'Sex: Male', f'Source: {source}', f'Chagas label: {label}']
+              age = 30 + index * 4
+              sex = 'Female' if index % 3 else 'Male'
+              comments = [f'Age: {age}', f'Sex: {sex}', f'Source: {source}', f'Chagas label: {label}']
               write_record(training, f'artificial_{index:02d}', 500, 5000, leads, comments, index)
-          write_record(holdout, 'artificial_500hz', 500, 5000, leads, [], 101)
-          write_record(holdout, 'artificial_400hz_7sec_reordered', 400, 2800, leads[::-1], [], 102)
-          write_record(holdout, 'artificial_100hz', 100, 1000, leads, [], 103)
+          holdout_cases = {
+              'artificial_500hz_complete': (500, 5000, leads, ['Age: 62', 'Sex: Female']),
+              'artificial_400hz_7sec_age_missing': (400, 2800, leads[::-1], ['Sex: Male']),
+              'artificial_100hz_sex_missing': (100, 1000, leads, ['Age: 70']),
+              'artificial_500hz_both_missing': (500, 5000, leads, []),
+          }
+          for index, (name, args) in enumerate(holdout_cases.items(), 101):
+              write_record(holdout, name, *args, index)
           report = {
               'purpose': 'Container and training/inference interface verification; no performance estimate.',
               'data': 'Artificial waveforms only; no patient data.',
               'versions': versions, 'python': sys.version,
               'official_reference_commit': '6d26eec583200734bb03e08955df430f65ed2bc5',
               'official_wrapper_sha256': expected_hashes,
-              'training_records': 12, 'inference_records': 3,
+              'training_records': 12, 'inference_records': sorted(holdout_cases),
               'packaged_model_sha256': bundled_sha,
           }
           (root / 'environment-and-fixtures.json').write_text(json.dumps(report, indent=2))
           print(json.dumps(report, indent=2))
           PY
 
-      - name: Train through the official wrapper offline on CPU
+      - name: Train both branches through the official wrapper offline on CPU
         shell: bash
         run: |
           docker run --rm --network none \
@@ -138,7 +149,7 @@ jobs:
             --mount "type=bind,source=$SMOKE_DIR/outputs-trained,target=/outputs" \
             ecg-chagas:smoke python run_model.py -d /data -m /challenge/model -o /outputs -v
 
-      - name: Check outputs and optionally run the supplied inference bundle offline
+      - name: Verify learned weights and run the frozen inference bundle offline
         shell: bash
         run: |
           docker run --rm -i --network none \
@@ -156,42 +167,47 @@ jobs:
           from helper_code import get_label, get_probability, load_text
 
           root = Path('/smoke')
-          checkpoint = torch.load(root / 'trained/pl_model.pt', map_location='cpu')
-          assert checkpoint['format'] == 'ecg-chagas-pl-v1'
-          assert checkpoint['qa_only'] is True
-          phase_updates = checkpoint['training']['phase_updates']
-          assert phase_updates['head'] >= 1 and phase_updates['joint'] >= 1, phase_updates
-          assert checkpoint['training']['new_SSL_updates'] == 0
-          initial = torch.load('assets/pl_initialization.pt', map_location='cpu')
-          assert set(initial['model']) == set(checkpoint['model'])
-          changed = [name for name, tensor in checkpoint['model'].items()
-                     if not torch.equal(tensor, initial['model'][name])]
-          assert changed, 'Training must actually update model weights.'
+          proof = json.loads((root / 'environment-and-fixtures.json').read_text())
+          ensemble = torch.load(root / 'trained/ensemble.pt', map_location='cpu', weights_only=True)
+          assert ensemble['format'] == 'ecg-chagas-ensemble-v1'
+          initial = torch.load('assets/pl_initialization.pt', map_location='cpu', weights_only=True)['model']
+          training = {}
+          for role in ('PL', 'DEMO'):
+              checkpoint = ensemble[role]
+              assert checkpoint['format'] == f'ecg-chagas-{role.lower()}-v1'
+              assert checkpoint['qa_only'] is True
+              assert checkpoint['training']['records'] == proof['training_records']
+              phase_updates = checkpoint['training']['phase_updates']
+              assert phase_updates['head'] >= 1 and phase_updates['joint'] >= 1, phase_updates
+              assert checkpoint['training']['new_SSL_updates'] == 0
+              state = checkpoint['model']
+              assert set(initial) <= set(state)
+              changed = [name for name in initial if not torch.equal(state[name], initial[name])]
+              assert any(name.startswith('encoder.') for name in changed), (role, 'Encoder did not train.')
+              assert any(name.startswith('readout.') for name in changed), (role, 'Classifier did not train.')
+              if role == 'DEMO':
+                  assert any(torch.count_nonzero(state[name]) > 0 for name in
+                             ('readout.film.2.weight', 'readout.film.2.bias')), 'FiLM did not train.'
+              training[role] = {'supervised_phase_updates': phase_updates, 'changed_shared_tensors': len(changed)}
 
           def check_outputs(folder):
               paths = sorted(folder.glob('*.txt'))
-              assert len(paths) == 3, [str(path) for path in paths]
+              assert [path.stem for path in paths] == proof['inference_records']
               outputs = {}
               for path in paths:
                   text = load_text(str(path))
                   name = text.splitlines()[0]
                   label, probability = get_label(text), get_probability(text)
                   assert math.isfinite(float(probability)) and 0 <= float(probability) <= 1
-                  assert int(label) in (0, 1), (name, label)
+                  assert float(label) == int(float(probability) >= 0.5), (name, label, probability)
                   outputs[name] = {'label': int(label), 'probability': float(probability)}
               return outputs
 
-          report = {'trained_outputs': check_outputs(root / 'outputs-trained'),
-                    'supervised_phase_updates': phase_updates, 'changed_state_tensors': len(changed),
-                    'new_SSL_updates': 0}
-          proof = json.loads((root / 'environment-and-fixtures.json').read_text())
-          if proof['packaged_model_sha256'] is not None:
-              assert hashlib.sha256(Path('assets/pl_model.pt').read_bytes()).hexdigest() == proof['packaged_model_sha256']
-              subprocess.run([sys.executable, 'run_model.py', '-d', str(root / 'unlabeled'),
-                              '-m', '/challenge/model', '-o', str(root / 'outputs-bundle'), '-v'], check=True)
-              report['supplied_bundle_outputs'] = check_outputs(root / 'outputs-bundle')
-          else:
-              report['supplied_bundle_outputs'] = 'Not present; only retraining and reloading verified.'
+          assert hashlib.sha256(Path('assets/ensemble.pt').read_bytes()).hexdigest() == proof['packaged_model_sha256']
+          subprocess.run([sys.executable, 'run_model.py', '-d', str(root / 'unlabeled'),
+                          '-m', '/challenge/model', '-o', str(root / 'outputs-bundle'), '-v'], check=True)
+          report = {'training': training, 'trained_outputs': check_outputs(root / 'outputs-trained'),
+                    'frozen_outputs': check_outputs(root / 'outputs-bundle'), 'new_SSL_updates': 0}
           report['performance_claim'] = 'None: synthetic interface smoke test only.'
           (root / 'smoke-results.json').write_text(json.dumps(report, indent=2))
           print(json.dumps(report, indent=2))
